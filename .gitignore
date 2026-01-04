@@ -21,3 +21,5 @@ rad.json
 #Test results file
 TestResults.xml
 /bin/
+/executor/.idea/
+.idea/
