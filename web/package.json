@@ -1,0 +1,28 @@
+{
+  "name": "visiobot-web",
+  "private": true,
+  "version": "0.1.4",
+  "type": "module",
+  "scripts": {
+    "serve": "vite --host --mode development",
+    "dev": "vite --host --mode development",
+    "build": "vite build --mode production",
+    "preview": "vite preview",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@element-plus/icons-vue": "^2.3.1",
+    "axios": "^1.8.2",
+    "element-plus": "^2.10.2",
+    "pinia": "^2.2.2",
+    "vue": "^3.5.7",
+    "vue-i18n": "^9.14.5",
+    "vue-router": "^4.4.3"
+  },
+  "devDependencies": {
+    "@tauri-apps/api": "^2.0.0",
+    "@tauri-apps/cli": "^2.0.0",
+    "@vitejs/plugin-vue": "^5.0.3",
+    "vite": "^6.2.3"
+  }
+}

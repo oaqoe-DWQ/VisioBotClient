@@ -1,0 +1,1 @@
+import{L as e}from"./index-DcCeuxwj.js";function s(t={}){return e.get("/api/v1/test-reports",{params:t})}function o(t){return e.get(`/api/v1/test-reports/${t}`)}function p(t){return e.delete(`/api/v1/test-reports/${t}`)}function n(t){return e.post(`/api/v1/test-reports/${t}/stop`)}export{p as d,o as g,s as l,n as s};

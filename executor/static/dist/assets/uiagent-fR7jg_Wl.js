@@ -1,0 +1,1 @@
+import{L as n}from"./index-DcCeuxwj.js";function s(t){return n.post("/api/v1/uiagent/run",t)}function a(t={}){return n.get("/api/v1/uiagent/tasks",{params:t})}function u(t){return n.get(`/api/v1/uiagent/tasks/${t}`)}function i(t){return n.post(`/api/v1/uiagent/tasks/${t}/stop`)}export{u as getUIAgentTask,a as listUIAgentTasks,s as runUIAgent,i as stopUIAgentTask};

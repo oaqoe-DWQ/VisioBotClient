@@ -1,0 +1,1 @@
+import{L as t}from"./index-DcCeuxwj.js";function r(e,s){return t.post(`/api/v1/testcases/from-task/${e}`,s)}function n(e={}){return t.get("/api/v1/uiagent/cases",{params:e})}function u(e){return t.delete(`/api/v1/uiagent/cases/${e}`)}function c(e,s){return t.post(`/api/v1/testcases/${e}/execute`,s)}export{r as c,u as d,c as e,n as l};

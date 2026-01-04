@@ -1,0 +1,1783 @@
+package llm
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/lingcetech/visiobotclient/executor/global"
+	"github.com/lingcetech/visiobotclient/executor/llm/tools"
+	"github.com/lingcetech/visiobotclient/executor/model"
+	"github.com/lingcetech/visiobotclient/executor/uiagent"
+	"github.com/tmc/langchaingo/agents"
+	"github.com/tmc/langchaingo/callbacks"
+	"github.com/tmc/langchaingo/llms"
+	"github.com/tmc/langchaingo/schema"
+	langtools "github.com/tmc/langchaingo/tools"
+	"go.uber.org/zap"
+)
+
+// PlanTaskResult contains the plan steps and LLM interaction
+type PlanTaskResult struct {
+	Steps          []string              `json:"steps"`
+	LLMInteraction *model.LLMInteraction `json:"llm_interaction,omitempty"`
+}
+
+// PlanStepResult contains the plan for a single step
+type PlanStepResult struct {
+	ActionSteps    []uiagent.ActionStep  `json:"action_steps"`
+	LLMInteraction *model.LLMInteraction `json:"llm_interaction,omitempty"`
+}
+
+// AgentConfig holds configuration for the LangChain Agent.
+type AgentConfig struct {
+	// LLM settings
+	BaseURL         string
+	APIKey          string
+	Model           string
+	ReasoningEffort string // Reasoning effort level
+
+	// Agent settings
+	DeviceID        string
+	Lang            string // "zh" or "en"
+	MaxSteps        int
+	Stream          bool
+	SystemPrompt    string // Custom system prompt (optional)
+	UseTaskPlanning bool   // Whether to use task decomposition planning
+
+	// Callbacks for streaming
+	OnToken func(token string)
+}
+
+// StepResult represents the result of a single agent step.
+type StepResult struct {
+	Success  bool
+	Finished bool
+	Thinking string
+	Message  string
+	Action   *ParsedAction
+	Log      *RunLog
+	Err      error
+}
+
+// ParsedAction represents a parsed action from the agent.
+type ParsedAction struct {
+	Name string
+	Args map[string]interface{}
+	Raw  string
+}
+
+// RunLog records the execution history.
+type RunLog struct {
+	Task      string
+	DeviceID  string
+	Steps     []StepExecution
+	Variables map[string]interface{}
+}
+
+// StepExecution records a single step execution.
+type StepExecution struct {
+	Index     int
+	Action    string
+	Result    StepExecResult
+	Timestamp time.Time
+}
+
+// StepExecResult uses the one from uiagent package
+// type StepExecResult = uiagent.StepExecResult
+
+
+// UIAgent defines the interface for UI automation agent.
+type UIAgent interface {
+	Run(ctx context.Context, task string) (*StepResult, error)
+	Step(ctx context.Context, task string) (*StepResult, error)
+	PlanTask(ctx context.Context, task string) (*PlanTaskResult, error)
+	PlanStepActions(ctx context.Context, step string) (*PlanStepActionsResult, error)
+	Reset()
+	GetLog() *RunLog
+}
+
+// LangChainAgent implements UIAgent using langchaingo.
+type LangChainAgent struct {
+	config   AgentConfig
+	llm      llms.Model
+	memory   *ConversationMemory
+	tools    []langtools.Tool
+	executor *agents.Executor
+	runner   tools.UIRunner
+	platform tools.Platform
+
+	log              RunLog
+	operationHistory []OperationRecord
+	taskID           string // Current task ID for interaction records
+	planSteps        []string // Planned task steps
+}
+
+// OperationRecord records a single operation in history.
+type OperationRecord struct {
+	StepIndex int
+	Thinking  string
+	Action    string
+	Result    string
+	Timestamp time.Time
+}
+
+// NewLangChainAgent creates a new LangChain-based agent.
+func NewLangChainAgent(cfg AgentConfig, runner tools.UIRunner, platform tools.Platform) (*LangChainAgent, error) {
+	// Create LLM client
+	client, err := NewClient(Config{
+		BaseURL: cfg.BaseURL,
+		APIKey:  cfg.APIKey,
+		Model:   cfg.Model,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create LLM client: %w", err)
+	}
+	llm := client.GetLLM()
+
+	// Create memory
+	memory := NewConversationMemory(DefaultMemoryConfig())
+
+	// Create tools
+	agentTools := make([]langtools.Tool, 0)
+
+	// Add UI tools
+	uiTools := tools.CreateUITools(cfg.DeviceID, runner)
+	agentTools = append(agentTools, uiTools...)
+
+	// Add screenshot tool
+	screenshotTool := tools.CreateScreenshotTool(cfg.DeviceID, platform)
+	agentTools = append(agentTools, screenshotTool)
+
+	// Add extension tools (with LLM for translation/doc generation)
+	extTools := tools.CreateExtensionTools(llm)
+	agentTools = append(agentTools, extTools...)
+
+	agent := &LangChainAgent{
+		config:   cfg,
+		llm:      llm,
+		memory:   memory,
+		tools:    agentTools,
+		runner:   runner,
+		platform: platform,
+		log: RunLog{
+			Task:      "",
+			DeviceID:  cfg.DeviceID,
+			Steps:     []StepExecution{},
+			Variables: make(map[string]interface{}),
+		},
+	}
+
+	return agent, nil
+}
+
+// initExecutor initializes the agent executor with system prompt.
+func (a *LangChainAgent) initExecutor(ctx context.Context, task string) error {
+	zap.L().Info("initExecutor: getting system prompt")
+	// Get system prompt
+	systemPrompt := a.config.SystemPrompt
+	if systemPrompt == "" {
+		lang := PromptLangChinese
+		if a.config.Lang == "en" {
+			lang = PromptLangEnglish
+		}
+		systemPrompt, _ = FormatSystemPrompt(PromptConfig{
+			Language: lang,
+		})
+	}
+	zap.L().Info("initExecutor: system prompt ready", zap.Int("prompt_length", len(systemPrompt)))
+
+	// Build agent options
+	opts := []agents.Option{
+		agents.WithMaxIterations(a.config.MaxSteps),
+		// Include intermediate tool steps so we can tell whether the model actually executed any UI actions.
+		agents.WithReturnIntermediateSteps(),
+	}
+
+	// Add callbacks if streaming is enabled
+	if a.config.Stream && a.config.OnToken != nil {
+		handler := &streamCallbackHandler{onToken: a.config.OnToken}
+		opts = append(opts, agents.WithCallbacksHandler(handler))
+	}
+	zap.L().Info("initExecutor: options configured", zap.Int("num_tools", len(a.tools)))
+
+	// Create executor with tools
+	zap.L().Info("initExecutor: calling agents.Initialize")
+	executor, err := agents.Initialize(
+		a.llm,
+		a.tools,
+		agents.ConversationalReactDescription,
+		opts...,
+	)
+	if err != nil {
+		zap.L().Error("initExecutor: agents.Initialize failed", zap.Error(err))
+		return fmt.Errorf("initialize agent: %w", err)
+	}
+	zap.L().Info("initExecutor: executor created successfully")
+
+	a.executor = executor
+	return nil
+}
+
+// Run executes the full task until completion or max steps using task decomposition.
+func (a *LangChainAgent) Run(ctx context.Context, task string) (*StepResult, error) {
+	zap.L().Info("LangChainAgent.Run started", zap.String("task", task), zap.String("device_id", a.config.DeviceID))
+	a.log.Task = task
+
+	// Step 1: Plan the task into steps
+	zap.L().Info("planning task into steps")
+	planResult, err := a.PlanTask(ctx, task)
+	if err != nil {
+		zap.L().Error("task planning failed", zap.Error(err))
+		// Fallback: treat original task as single step
+		a.planSteps = []string{task}
+		zap.L().Info("fallback to single step", zap.Strings("plan_steps", a.planSteps))
+	} else {
+		a.planSteps = planResult.Steps
+		zap.L().Info("task planned successfully", zap.Int("step_count", len(a.planSteps)), zap.Strings("steps", a.planSteps))
+
+		// Store plan steps in log variables for export/replay
+		if a.log.Variables == nil {
+			a.log.Variables = make(map[string]interface{})
+		}
+		a.log.Variables["plan_steps"] = a.planSteps
+	}
+
+	// Step 2: Execute each planned step
+	maxSteps := a.config.MaxSteps
+	if maxSteps <= 0 {
+		maxSteps = 30
+	}
+
+	var lastResult *StepResult
+	stepIndex := 0
+
+	for stepIndex < len(a.planSteps) && stepIndex < maxSteps {
+		currentStep := a.planSteps[stepIndex]
+		zap.L().Info("executing planned step",
+			zap.Int("step_index", stepIndex+1),
+			zap.Int("total_steps", len(a.planSteps)),
+			zap.String("step", currentStep))
+
+		// Execute the step
+		result, err := a.StepWithPlan(ctx, currentStep, stepIndex)
+		if result != nil {
+			lastResult = result
+		}
+		if err != nil {
+			zap.L().Error("step execution failed", zap.Int("step_index", stepIndex), zap.Error(err))
+			return result, err
+		}
+
+		// Check if step is completed (Finish action called)
+		if result != nil && result.Finished {
+			zap.L().Info("step completed", zap.Int("step_index", stepIndex))
+			stepIndex++
+			continue
+		}
+
+		// Check if we should skip this step
+		if result != nil && result.Action != nil && result.Action.Name == "Skip" {
+			zap.L().Info("step skipped", zap.Int("step_index", stepIndex))
+			stepIndex++
+			continue
+		}
+
+		// If step didn't finish and wasn't skipped, continue to next iteration
+		// This allows for multi-action steps that need several LLM calls
+	}
+
+	// Check if all planned steps are completed
+	if stepIndex >= len(a.planSteps) {
+		if lastResult == nil {
+			return nil, errors.New("all steps completed but no result")
+		}
+		zap.L().Info("all planned steps completed successfully")
+		return lastResult, nil
+	}
+
+	// Max steps reached before completing all planned steps
+	if lastResult == nil {
+		return nil, errors.New("no steps executed")
+	}
+	lastResult.Err = fmt.Errorf("max steps reached: %d (completed %d/%d planned steps)", maxSteps, stepIndex, len(a.planSteps))
+	return lastResult, lastResult.Err
+}
+
+// StepWithPlan executes a single planned step with enhanced context
+func (a *LangChainAgent) StepWithPlan(ctx context.Context, step string, stepIndex int) (*StepResult, error) {
+	zap.L().Info("LangChainAgent.StepWithPlan started", zap.String("step", step), zap.Int("step_index", stepIndex))
+
+	// Initialize executor if not already done
+	if a.executor == nil {
+		zap.L().Info("initializing executor for step execution")
+		if err := a.initExecutor(ctx, step); err != nil {
+			zap.L().Error("failed to initialize executor", zap.Error(err))
+			return nil, err
+		}
+	}
+
+	startTime := time.Now()
+
+	// Capture current screen state
+	zap.L().Info("capturing screen state")
+	state, err := a.platform.CaptureState(ctx)
+	if err != nil {
+		zap.L().Error("failed to capture screen state", zap.Error(err))
+		return &StepResult{
+			Success:  false,
+			Finished: false,
+			Err:      fmt.Errorf("capture state: %w", err),
+		}, err
+	}
+	zap.L().Info("screen state captured", zap.String("app", state.App))
+
+	// Build input with enhanced context including plan information
+	input := a.buildStepInputWithPlan(step, stepIndex, state)
+	zap.L().Debug("built input for executor", zap.Int("input_length", len(input)))
+
+	// Call executor
+	zap.L().Info("calling LLM executor")
+	result, err := a.executor.Call(ctx, map[string]any{
+		"input": input,
+	})
+	if err != nil {
+		zap.L().Error("agent executor error", zap.Error(err))
+		return &StepResult{
+			Success:  false,
+			Finished: false,
+			Message:  err.Error(),
+			Err:      err,
+		}, err
+	}
+
+	// Parse output
+	output, ok := result["output"].(string)
+	if !ok {
+		output = fmt.Sprintf("%v", result["output"])
+	}
+	zap.L().Info("LLM executor returned", zap.String("output", truncateStr(output, 500)))
+
+	// Extract intermediate steps (tool calls + observations)
+	intermediateSteps, _ := result["intermediateSteps"].([]schema.AgentStep)
+	zap.L().Debug("LLM intermediate steps", zap.Int("count", len(intermediateSteps)))
+
+	// If the model "finished" without executing any tools, it's usually a hallucinated completion.
+	// Treat this as an error so callers can tune prompts/models instead of silently succeeding.
+	if len(intermediateSteps) == 0 {
+		// Check if the output contains task completion keywords
+		completionKeywords := []string{"完成", "任务完成", "已完成", "成功", "finished", "completed", "done", "success"}
+		isHallucinated := false
+		for _, keyword := range completionKeywords {
+			if strings.Contains(strings.ToLower(output), strings.ToLower(keyword)) {
+				isHallucinated = true
+				break
+			}
+		}
+
+		if isHallucinated {
+			return &StepResult{
+				Success:  false,
+				Finished: false,
+				Message:  output,
+				Err:      fmt.Errorf("LLM hallucinated step completion: returned final answer '%s' without executing any UI tools. The model must use tools like Tap, Type, Launch, etc. to actually interact with the device interface", truncateStr(output, 100)),
+			}, fmt.Errorf("llm hallucinated completion without tool execution")
+		}
+
+		// If not clearly hallucinated but no tools used, still treat as error but with different message
+		return &StepResult{
+			Success:  false,
+			Finished: false,
+			Message:  output,
+			Err:      fmt.Errorf("LLM returned final answer without tool execution. Expected tools to be used for UI interaction"),
+		}, fmt.Errorf("llm returned final answer without tool execution")
+	}
+
+	// Save to memory
+	_ = a.memory.SaveContext(ctx, input, output)
+
+	// Prefer deriving the last action from intermediate steps.
+	action := a.parseAction(output)
+	if action.Name == "" {
+		last := intermediateSteps[len(intermediateSteps)-1]
+		action.Name = last.Action.Tool
+		action.Raw = last.Action.Log
+	}
+	zap.L().Info("parsed action", zap.String("action_name", action.Name), zap.Any("action_args", action.Args))
+
+	// Executor.Call only returns nil error when the underlying agent emits a final answer.
+	// Since we require at least one tool step above, treat this as finished for this run.
+	finished := strings.Contains(output, "TASK_FINISHED:") ||
+		(action.Name == "Finish" || action.Name == "Done")
+
+	zap.L().Info("step execution result", zap.Bool("finished", finished), zap.String("action_name", action.Name))
+
+	// Record step
+	stepExec := StepExecution{
+		Index:     len(a.log.Steps),
+		Action:    action.Raw,
+		Timestamp: startTime,
+		Result: StepExecResult{
+			Success:   true,
+			Message:   output,
+			StartedAt: startTime,
+			EndedAt:   time.Now(),
+		},
+	}
+	a.log.Steps = append(a.log.Steps, stepExec)
+
+	// Record operation history
+	a.operationHistory = append(a.operationHistory, OperationRecord{
+		StepIndex: len(a.log.Steps) - 1,
+		Action:    action.Raw,
+		Result:    output,
+		Timestamp: time.Now(),
+	})
+
+	return &StepResult{
+		Success:  true,
+		Finished: finished,
+		Message:  output,
+		Action:   action,
+	}, nil
+}
+
+// Step executes a single agent step.
+func (a *LangChainAgent) Step(ctx context.Context, task string) (*StepResult, error) {
+	zap.L().Info("LangChainAgent.Step started", zap.String("task", task))
+	startTime := time.Now()
+
+	// Capture current screen state
+	zap.L().Info("capturing screen state")
+	state, err := a.platform.CaptureState(ctx)
+	if err != nil {
+		zap.L().Error("failed to capture screen state", zap.Error(err))
+		return &StepResult{
+			Success:  false,
+			Finished: false,
+			Err:      fmt.Errorf("capture state: %w", err),
+		}, err
+	}
+	zap.L().Info("screen state captured", zap.String("app", state.App))
+
+	// Build input with context
+	input := a.buildInput(task, state)
+	zap.L().Debug("built input for executor", zap.Int("input_length", len(input)))
+
+	// Call executor
+	zap.L().Info("calling LLM executor")
+	result, err := a.executor.Call(ctx, map[string]any{
+		"input": input,
+	})
+	if err != nil {
+		zap.L().Error("agent executor error", zap.Error(err))
+		return &StepResult{
+			Success:  false,
+			Finished: false,
+			Message:  err.Error(),
+			Err:      err,
+		}, err
+	}
+
+	// Parse output
+	output, ok := result["output"].(string)
+	if !ok {
+		output = fmt.Sprintf("%v", result["output"])
+	}
+	zap.L().Info("LLM executor returned", zap.String("output", truncateStr(output, 500)))
+
+	// Extract intermediate steps (tool calls + observations)
+	intermediateSteps, _ := result["intermediateSteps"].([]schema.AgentStep)
+	zap.L().Debug("LLM intermediate steps", zap.Int("count", len(intermediateSteps)))
+
+	// If the model "finished" without executing any tools, it's usually a hallucinated completion.
+	// Treat this as an error so callers can tune prompts/models instead of silently succeeding.
+	if len(intermediateSteps) == 0 {
+		// Check if the output contains task completion keywords
+		completionKeywords := []string{"完成", "任务完成", "已完成", "成功", "finished", "completed", "done", "success"}
+		isHallucinated := false
+		for _, keyword := range completionKeywords {
+			if strings.Contains(strings.ToLower(output), strings.ToLower(keyword)) {
+				isHallucinated = true
+				break
+			}
+		}
+
+		if isHallucinated {
+			return &StepResult{
+				Success:  false,
+				Finished: false,
+				Message:  output,
+				Err:      fmt.Errorf("LLM hallucinated task completion: returned final answer '%s' without executing any UI tools. The model must use tools like Tap, Type, Launch, etc. to actually interact with the device interface", truncateStr(output, 100)),
+			}, fmt.Errorf("llm hallucinated completion without tool execution")
+		}
+
+		// If not clearly hallucinated but no tools used, still treat as error but with different message
+		return &StepResult{
+			Success:  false,
+			Finished: false,
+			Message:  output,
+			Err:      fmt.Errorf("LLM returned final answer without tool execution. Expected tools to be used for UI interaction"),
+		}, fmt.Errorf("llm returned final answer without tool execution")
+	}
+
+	// Save to memory
+	_ = a.memory.SaveContext(ctx, input, output)
+
+	// Prefer deriving the last action from intermediate steps.
+	action := a.parseAction(output)
+	if action.Name == "" {
+		last := intermediateSteps[len(intermediateSteps)-1]
+		action.Name = last.Action.Tool
+		action.Raw = last.Action.Log
+	}
+	zap.L().Info("parsed action", zap.String("action_name", action.Name), zap.Any("action_args", action.Args))
+
+	// Executor.Call only returns nil error when the underlying agent emits a final answer.
+	// Since we require at least one tool step above, treat this as finished for this run.
+	finished := true
+	zap.L().Info("isFinished check", zap.Bool("finished", finished), zap.String("action_name", action.Name))
+
+	// Record step
+	stepExec := StepExecution{
+		Index:     len(a.log.Steps),
+		Action:    action.Raw,
+		Timestamp: startTime,
+		Result: StepExecResult{
+			Success:   true,
+			Message:   output,
+			StartedAt: startTime,
+			EndedAt:   time.Now(),
+		},
+	}
+	a.log.Steps = append(a.log.Steps, stepExec)
+
+	// Record operation history
+	a.operationHistory = append(a.operationHistory, OperationRecord{
+		StepIndex: len(a.log.Steps) - 1,
+		Action:    action.Raw,
+		Result:    output,
+		Timestamp: time.Now(),
+	})
+
+	return &StepResult{
+		Success:  true,
+		Finished: finished,
+		Message:  output,
+		Action:   action,
+	}, nil
+}
+
+// buildInput builds the input prompt for the agent.
+func (a *LangChainAgent) buildInput(task string, state *tools.ScreenState) string {
+	var sb strings.Builder
+
+	// Task
+	sb.WriteString(fmt.Sprintf("任务: %s\n\n", task))
+
+	// Current screen state
+	sb.WriteString("=== 当前屏幕状态 ===\n")
+	sb.WriteString(fmt.Sprintf("应用: %s\n", state.App))
+
+	// Page source (truncated)
+	if state.PageSource != "" {
+		pageSource := state.PageSource
+		if len(pageSource) > 2000 {
+			pageSource = pageSource[:2000] + "...(truncated)"
+		}
+		sb.WriteString(fmt.Sprintf("页面源:\n%s\n", pageSource))
+	}
+
+	// Operation history
+	if len(a.operationHistory) > 0 {
+		sb.WriteString("\n=== 已完成的操作 ===\n")
+		for i, op := range a.operationHistory {
+			sb.WriteString(fmt.Sprintf("步骤 %d: %s\n", i+1, op.Action))
+			if op.Result != "" {
+				sb.WriteString(fmt.Sprintf("  结果: %s\n", truncateStr(op.Result, 100)))
+			}
+		}
+	}
+
+	// Instructions
+	sb.WriteString("\n请根据当前屏幕状态和任务目标，选择合适的工具执行下一步操作。\n")
+	sb.WriteString("重要：你必须使用工具来实际执行UI操作，不能仅仅描述或假设任务已完成。\n")
+	sb.WriteString("如果任务已完成，请使用 Finish 工具。\n")
+	sb.WriteString("记住：直接输出任务完成声明会被视为错误，你必须通过工具调用来完成任务。\n")
+
+	return sb.String()
+}
+
+// parseAction parses action from agent output.
+func (a *LangChainAgent) parseAction(output string) *ParsedAction {
+	action := &ParsedAction{
+		Raw: output,
+	}
+
+	// Try to extract action name and args from output
+	// Format 1: Action: XXX
+	// Action Input: {...}
+	lines := strings.Split(output, "\n")
+	for i, line := range lines {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "Action:") {
+			action.Name = strings.TrimSpace(strings.TrimPrefix(line, "Action:"))
+		}
+		if strings.HasPrefix(line, "Action Input:") {
+			// Try to parse JSON input
+			inputStr := strings.TrimSpace(strings.TrimPrefix(line, "Action Input:"))
+			// Check next lines for JSON
+			if inputStr == "" && i+1 < len(lines) {
+				inputStr = strings.TrimSpace(lines[i+1])
+			}
+			if inputStr != "" {
+				var args map[string]interface{}
+				if err := json.Unmarshal([]byte(inputStr), &args); err == nil {
+					action.Args = args
+				}
+			}
+		}
+	}
+
+	// Format 2: Direct tool name + JSON args (e.g., "Wait\nWait\n{\"duration\": \"2s\"}")
+	if action.Name == "" {
+		lines := strings.Split(strings.TrimSpace(output), "\n")
+		for _, line := range lines {
+			line = strings.TrimSpace(line)
+			// Check if line is a known tool name
+			knownTools := []string{"Tap", "Swipe", "Type", "Launch", "Back", "Home", "Wait", "LongPress", "DoubleTap", "Finish", "Skip"}
+			for _, tool := range knownTools {
+				if line == tool {
+					action.Name = tool
+					break
+				}
+			}
+			if action.Name != "" {
+				break
+			}
+		}
+
+		// Look for JSON args in remaining lines
+		if action.Name != "" {
+			for _, line := range lines {
+				line = strings.TrimSpace(line)
+				if strings.HasPrefix(line, "{") && strings.HasSuffix(line, "}") {
+					var args map[string]interface{}
+					if err := json.Unmarshal([]byte(line), &args); err == nil {
+						action.Args = args
+						break
+					}
+				}
+			}
+		}
+	}
+
+	// Format 3: Try to parse the entire output as JSON (for structured responses)
+	if action.Name == "" && strings.HasPrefix(strings.TrimSpace(output), "{") {
+		var response struct {
+			Action string                 `json:"action"`
+			Args   map[string]interface{} `json:"args"`
+			Name   string                 `json:"name"`
+			Params map[string]interface{} `json:"params"`
+		}
+		if err := json.Unmarshal([]byte(output), &response); err == nil {
+			if response.Action != "" {
+				action.Name = response.Action
+				action.Args = response.Args
+			} else if response.Name != "" {
+				action.Name = response.Name
+				action.Args = response.Params
+				if action.Args == nil {
+					action.Args = response.Args
+				}
+			}
+		}
+	}
+
+	// If no action found, don't guess completion based on keywords.
+	// Rely on explicit tool calls (e.g. Finish) / executor outputs instead.
+
+	return action
+}
+
+// isFinished checks if the task is finished.
+func (a *LangChainAgent) isFinished(action *ParsedAction, output string) bool {
+	// Prefer an explicit Finish tool call marker.
+	if strings.Contains(output, "TASK_FINISHED:") {
+		zap.L().Info("task finished: Finish tool marker detected")
+		return true
+	}
+
+	// Only consider finished if action name explicitly indicates completion.
+	if action != nil && (action.Name == "Finish" || action.Name == "Done") {
+		zap.L().Info("task finished: action name indicates completion", zap.String("action_name", action.Name))
+		return true
+	}
+
+	return false
+}
+
+// Reset clears the agent state.
+func (a *LangChainAgent) Reset() {
+	_ = a.memory.Clear(context.Background())
+	a.operationHistory = nil
+	a.log = RunLog{
+		Task:      "",
+		DeviceID:  a.config.DeviceID,
+		Steps:     []StepExecution{},
+		Variables: make(map[string]interface{}),
+	}
+	a.executor = nil
+}
+
+// GetLog returns the execution log.
+func (a *LangChainAgent) GetLog() *RunLog {
+	return &a.log
+}
+
+// GetMemory returns the conversation memory.
+func (a *LangChainAgent) GetMemory() *ConversationMemory {
+	return a.memory
+}
+
+// GetTools returns the agent's tools.
+func (a *LangChainAgent) GetTools() []langtools.Tool {
+	return a.tools
+}
+
+// streamCallbackHandler handles streaming callbacks.
+type streamCallbackHandler struct {
+	callbacks.SimpleHandler
+	onToken func(string)
+}
+
+func (h *streamCallbackHandler) HandleLLMGenerateContentStart(ctx context.Context, ms []llms.MessageContent) {
+	// Called when LLM generation starts
+}
+
+func (h *streamCallbackHandler) HandleStreamingFunc(ctx context.Context, chunk []byte) {
+	if h.onToken != nil {
+		h.onToken(string(chunk))
+	}
+}
+
+// NewUIAgent creates an agent based on configuration.
+// If UseTaskPlanning is true, returns a DefaultAgent with task decomposition.
+// Otherwise, returns a LangChainAgent.
+func NewUIAgent(cfg AgentConfig, uiRunner tools.UIRunner, uiPlatform tools.Platform) (UIAgent, error) {
+	if cfg.UseTaskPlanning {
+		return NewTaskPlanningAgent(cfg, uiRunner, uiPlatform)
+	}
+	return NewLangChainAgent(cfg, uiRunner, uiPlatform)
+}
+
+// NewTaskPlanningAgent creates a new agent with task decomposition capabilities.
+func NewTaskPlanningAgent(cfg AgentConfig, uiRunner tools.UIRunner, uiPlatform tools.Platform) (UIAgent, error) {
+	// Create LLM client
+	llmClient, err := NewClient(Config{
+		BaseURL: cfg.BaseURL,
+		APIKey:  cfg.APIKey,
+		Model:   cfg.Model,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create LLM client: %w", err)
+	}
+
+	// Generate task ID
+	taskID := fmt.Sprintf("task_%d", time.Now().Unix())
+
+	// Create DefaultAgent with simplified interfaces
+	defaultAgent := NewDefaultAgent(
+		cfg,
+		llmClient,
+		uiPlatform, // Use uiPlatform directly as it implements the interface
+		uiRunner,   // Use uiRunner directly as it implements the interface
+		taskID,
+	)
+
+	return &TaskPlanningAgentWrapper{
+		defaultAgent: defaultAgent,
+		config:       cfg,
+	}, nil
+}
+
+// TaskPlanningAgentWrapper wraps the DefaultAgent to implement UIAgent interface.
+type TaskPlanningAgentWrapper struct {
+	defaultAgent *DefaultAgent
+	config       AgentConfig
+	log          RunLog
+}
+
+// Run implements UIAgent.Run
+func (w *TaskPlanningAgentWrapper) Run(ctx context.Context, task string) (*StepResult, error) {
+	// Initialize log
+	w.log = RunLog{
+		Task:      task,
+		DeviceID:  w.config.DeviceID,
+		Steps:     []StepExecution{},
+		Variables: make(map[string]interface{}),
+	}
+
+	// Run the default agent
+	result, err := w.defaultAgent.Run(ctx, task)
+	if err != nil {
+		return &StepResult{
+			Success: false,
+			Err:     err,
+		}, err
+	}
+
+	// Convert result
+	stepResult := &StepResult{
+		Success:  result.Success,
+		Finished: result.Finished,
+		Message:  result.Message,
+		Log:      &w.log,
+		Err:      result.Err,
+	}
+
+	// Copy plan steps to log variables
+	if result.Log != nil {
+		w.log.Variables = result.Log.Variables
+		w.log.Steps = make([]StepExecution, len(result.Log.Steps))
+		for i, step := range result.Log.Steps {
+			actionName := step.Action
+			if actionStep, ok := step.Action.(string); ok {
+				actionName = actionStep
+			} else if actionStep, ok := step.Action.(uiagent.ActionStep); ok {
+				actionName = actionStep.Name
+			}
+
+			w.log.Steps[i] = StepExecution{
+				Index:  step.Index,
+				Action: actionName,
+				Result: StepExecResult{
+					Success:   step.Result.Success,
+					Message:   "",
+					StartedAt: step.Result.StartedAt,
+					EndedAt:   step.Result.EndedAt,
+				},
+			}
+		}
+	}
+
+	return stepResult, nil
+}
+
+// Step implements UIAgent.Step - not used in task planning mode
+func (w *TaskPlanningAgentWrapper) Step(ctx context.Context, task string) (*StepResult, error) {
+	return nil, errors.New("Step not supported in task planning mode")
+}
+
+// Reset implements UIAgent.Reset
+func (w *TaskPlanningAgentWrapper) Reset() {
+	w.defaultAgent = nil
+	w.log = RunLog{}
+}
+
+// GetLog implements UIAgent.GetLog
+func (w *TaskPlanningAgentWrapper) GetLog() *RunLog {
+	return &w.log
+}
+
+// DefaultAgent implements the task decomposition agent
+type DefaultAgent struct {
+	config           AgentConfig
+	llmClient        *Client
+	platform         tools.Platform
+	runner           tools.UIRunner
+	taskID           string
+	currentStepIndex int
+	planSteps        []string
+}
+
+// NewDefaultAgent creates a new DefaultAgent
+func NewDefaultAgent(config AgentConfig, llmClient *Client, platform tools.Platform, runner tools.UIRunner, taskID string) *DefaultAgent {
+	return &DefaultAgent{
+		config:    config,
+		llmClient: llmClient,
+		platform:  platform,
+		runner:    runner,
+		taskID:    taskID,
+	}
+}
+
+// PlanTask breaks down a task into steps using LLM
+func (a *DefaultAgent) PlanTask(ctx context.Context, task string) (*PlanTaskResult, error) {
+	zap.L().Info("starting task planning", zap.String("task", task), zap.String("task_id", a.taskID))
+
+	// Get first call model from database
+	firstCallModel, err := a.getFirstCallModel()
+	if err != nil {
+		zap.L().Error("failed to get first call model", zap.Error(err))
+		return nil, fmt.Errorf("get first call model: %w", err)
+	}
+
+	if firstCallModel == nil {
+		zap.L().Warn("no first call model configured, falling back to current model")
+		firstCallModel = &model.LLMModel{
+			BaseURL:         a.config.BaseURL,
+			APIKey:          a.config.APIKey,
+			Model:           a.config.Model,
+			ReasoningEffort: a.config.ReasoningEffort,
+		}
+	}
+
+	// Create LLM client with first call model
+	llmClient, err := NewClient(Config{
+		BaseURL: firstCallModel.BaseURL,
+		APIKey:  firstCallModel.APIKey,
+		Model:   firstCallModel.Model,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create LLM client: %w", err)
+	}
+
+	// Build prompt for task planning
+	systemPrompt := a.buildPlanTaskSystemPrompt()
+	userPrompt := a.buildPlanTaskUserPrompt(task)
+
+	// Call LLM
+	startTime := time.Now()
+	messages := []llms.MessageContent{
+		llms.TextParts(llms.ChatMessageTypeSystem, systemPrompt),
+		llms.TextParts(llms.ChatMessageTypeHuman, userPrompt),
+	}
+
+	llmResponse, err := llmClient.GenerateContent(ctx, messages)
+	if err != nil {
+		return nil, fmt.Errorf("LLM call failed: %w", err)
+	}
+
+	// Extract content from response
+	content := ""
+	if len(llmResponse.Choices) > 0 {
+		content = llmResponse.Choices[0].Content
+	}
+
+	// Parse response
+	steps, err := a.parsePlanTaskResponse(content)
+	if err != nil {
+		zap.L().Warn("task plan parsing failed, falling back to single step", zap.Error(err))
+		steps = []string{task}
+	}
+
+	zap.L().Info("task plan parsed successfully",
+		zap.Int("step_count", len(steps)),
+		zap.Strings("steps", steps))
+
+	// Save LLM interaction to database
+	llmInteraction := &model.LLMInteraction{
+		TaskID:      a.taskID,
+		StepIndex:   -1, // -1 indicates task planning
+		RequestType: "plan",
+		Request:     userPrompt,
+		Response:    content,
+		RawResponse: content,
+		TokensUsed:  0, // Not available from GenerateContent
+		LatencyMs:   time.Since(startTime).Milliseconds(),
+		CreatedAt:   time.Now(),
+	}
+
+	if err := global.DB.Create(llmInteraction).Error; err != nil {
+		zap.L().Error("failed to save LLM interaction", zap.Error(err))
+	}
+
+	// Store plan steps
+	a.planSteps = steps
+
+	return &PlanTaskResult{
+		Steps:          steps,
+		LLMInteraction: llmInteraction,
+	}, nil
+}
+
+// PlanStepActions breaks down a single step into executable actions
+func (a *DefaultAgent) PlanStepActions(ctx context.Context, step string, stepIndex int) (*PlanStepResult, error) {
+	zap.L().Info("starting step planning", zap.String("step", step), zap.Int("step_index", stepIndex))
+
+	// Get current screen state
+	screenState, err := a.platform.CaptureState(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("capture screen state: %w", err)
+	}
+
+	// Convert to uiagent.ScreenInfo
+	screenInfo := uiagent.ScreenInfo{
+		App:              screenState.App,
+		ScreenshotBase64: screenState.ScreenshotBase64,
+		Extras:           screenState.Extras,
+	}
+
+	// Build prompt for step planning
+	systemPrompt := a.buildPlanStepSystemPrompt()
+	userPrompt := a.buildPlanStepUserPrompt(step, screenInfo)
+
+	// Call LLM
+	startTime := time.Now()
+	messages := []llms.MessageContent{
+		llms.TextParts(llms.ChatMessageTypeSystem, systemPrompt),
+		llms.TextParts(llms.ChatMessageTypeHuman, userPrompt),
+	}
+
+	llmResponse, err := a.llmClient.GenerateContent(ctx, messages)
+	if err != nil {
+		return nil, fmt.Errorf("LLM call failed: %w", err)
+	}
+
+	// Extract content from response
+	content := ""
+	if len(llmResponse.Choices) > 0 {
+		content = llmResponse.Choices[0].Content
+	}
+
+	// Parse response
+	actionSteps, err := a.parsePlanStepResponse(content)
+	if err != nil {
+		zap.L().Warn("step plan parsing failed, using step as single action", zap.Error(err), zap.String("step", step))
+		// Fallback: create a single action step
+		actionSteps = []uiagent.ActionStep{{
+			Name:     "ExecuteStep",
+			Params:   map[string]interface{}{"step": step},
+			DeviceID: a.config.DeviceID,
+		}}
+	}
+
+	zap.L().Info("step plan parsed successfully",
+		zap.Int("action_count", len(actionSteps)),
+		zap.String("step", step))
+
+	// Save LLM interaction to database
+	llmInteraction := &model.LLMInteraction{
+		TaskID:      a.taskID,
+		StepIndex:   stepIndex,
+		RequestType: "step",
+		Request:     userPrompt,
+		Response:    content,
+		RawResponse: content,
+		TokensUsed:  0, // Not available from GenerateContent
+		LatencyMs:   time.Since(startTime).Milliseconds(),
+		CreatedAt:   time.Now(),
+	}
+
+	if err := global.DB.Create(llmInteraction).Error; err != nil {
+		zap.L().Error("failed to save LLM interaction", zap.Error(err))
+	}
+
+	return &PlanStepResult{
+		ActionSteps:    actionSteps,
+		LLMInteraction: llmInteraction,
+	}, nil
+}
+
+// Run executes the complete task with planning
+func (a *DefaultAgent) Run(ctx context.Context, task string) (*StepResult, error) {
+	zap.L().Info("DefaultAgent.Run started", zap.String("task", task), zap.String("task_id", a.taskID))
+
+	// Step 1: Plan the task
+	planResult, err := a.PlanTask(ctx, task)
+	if err != nil {
+		zap.L().Error("task planning failed", zap.Error(err))
+		return &StepResult{
+			Success: false,
+			Err:     fmt.Errorf("plan task: %w", err),
+		}, err
+	}
+
+	// Step 2: Execute each planned step
+	runLog := &RunLog{
+		Task:     task,
+		DeviceID: a.config.DeviceID,
+		Steps:    []StepExecution{},
+		Variables: map[string]interface{}{
+			"plan_steps": planResult.Steps,
+		},
+	}
+
+	for i, step := range planResult.Steps {
+		a.currentStepIndex = i
+		zap.L().Info("executing planned step", zap.Int("step_index", i), zap.String("step", step))
+
+		// Plan actions for this step
+		stepResult, err := a.PlanStepActions(ctx, step, i)
+		if err != nil {
+			zap.L().Error("step planning failed", zap.Error(err), zap.Int("step_index", i))
+			return &StepResult{
+				Success: false,
+				Err:     fmt.Errorf("plan step %d: %w", i, err),
+			}, err
+		}
+
+		// Execute actions for this step
+		for j, actionStep := range stepResult.ActionSteps {
+			zap.L().Debug("executing action", zap.Int("step_index", i), zap.Int("action_index", j), zap.String("action", actionStep.Name))
+
+			startTime := time.Now()
+			execResult, err := a.runner.RunStep(ctx, actionStep)
+
+			stepExec := StepExecution{
+				Index:  i*100 + j, // Combine step and action index
+				Action: actionStep.Name,
+				Result: StepExecResult{
+					Success:   execResult.Success,
+					Message:   "",
+					StartedAt: startTime,
+					EndedAt:   execResult.EndedAt,
+				},
+			}
+
+			if err != nil {
+				stepExec.Result.Success = false
+				stepExec.Result.Error = err.Error()
+				stepExec.Result.EndedAt = time.Now()
+				zap.L().Error("action execution failed", zap.Error(err), zap.String("action", actionStep.Name))
+			} else {
+				stepExec.Result.EndedAt = time.Now()
+				zap.L().Info("action executed successfully", zap.String("action", actionStep.Name))
+			}
+
+			runLog.Steps = append(runLog.Steps, stepExec)
+		}
+	}
+
+	// Return final result
+	return &StepResult{
+		Success:  true,
+		Finished: true,
+		Message:  "Task completed successfully",
+		Log:      runLog,
+	}, nil
+}
+
+// GetPlanSteps returns the planned steps
+func (a *DefaultAgent) GetPlanSteps() []string {
+	return a.planSteps
+}
+
+// GetCurrentStepIndex returns the current step index
+func (a *DefaultAgent) GetCurrentStepIndex() int {
+	return a.currentStepIndex
+}
+
+// getFirstCallModel retrieves the first call model from database
+func (a *DefaultAgent) getFirstCallModel() (*model.LLMModel, error) {
+	var firstCallModel model.LLMModel
+	if err := global.DB.Where("is_first_call_model = ?", true).First(&firstCallModel).Error; err != nil {
+		return nil, err
+	}
+	return &firstCallModel, nil
+}
+
+// buildPlanTaskSystemPrompt builds the system prompt for task planning
+func (a *DefaultAgent) buildPlanTaskSystemPrompt() string {
+	lang := a.config.Lang
+	if lang == "" {
+		lang = "zh"
+	}
+
+	if lang == "zh" {
+		return `你是一个任务规划专家，负责将复杂的手机操作任务分解为具体的、可执行的步骤。
+
+任务分解原则：
+1. 原子性：每个步骤应该是独立可执行的完整操作
+2. 可执行性：步骤应该足够具体，能够被自动化工具执行
+3. 逻辑顺序：步骤之间要有明确的先后关系
+4. 完整性：所有步骤加起来应该覆盖完整的任务目标
+
+任务类型示例：
+- 消息发送：打开应用 → 选择联系人 → 输入内容 → 发送
+- 内容搜索：打开应用 → 点击搜索框 → 输入关键词 → 执行搜索
+- 设置修改：进入设置 → 找到对应选项 → 修改值 → 保存
+
+输出格式要求：
+请以JSON格式输出，格式如下：
+{
+  "steps": [
+    "步骤1的具体描述",
+    "步骤2的具体描述",
+    "步骤3的具体描述"
+  ]
+}
+
+只输出JSON，不要其他内容。`
+	}
+
+	return `You are a task planning expert responsible for breaking down complex mobile operation tasks into specific, executable steps.
+
+Task decomposition principles:
+1. Atomicity: Each step should be an independently executable complete operation
+2. Executability: Steps should be specific enough to be executed by automation tools
+3. Logical order: Steps should have clear sequential relationships
+4. Completeness: All steps together should cover the complete task objective
+
+Task type examples:
+- Message sending: Open app → Select contact → Input content → Send
+- Content search: Open app → Click search box → Input keywords → Execute search
+- Setting modification: Enter settings → Find corresponding option → Modify value → Save
+
+Output format requirements:
+Please output in JSON format as follows:
+{
+  "steps": [
+    "Specific description of step 1",
+    "Specific description of step 2",
+    "Specific description of step 3"
+  ]
+}
+
+Output only JSON, no other content.`
+}
+
+// buildPlanTaskUserPrompt builds the user prompt for task planning
+func (a *DefaultAgent) buildPlanTaskUserPrompt(task string) string {
+	lang := a.config.Lang
+	if lang == "" {
+		lang = "zh"
+	}
+
+	if lang == "zh" {
+		return fmt.Sprintf(`请将以下任务分解为具体的执行步骤：
+
+任务：%s
+
+请分析这个任务的执行流程，将其分解为多个具体的、可执行的步骤。每个步骤应该是一个完整的操作单元。`, task)
+	}
+
+	return fmt.Sprintf(`Please break down the following task into specific execution steps:
+
+Task: %s
+
+Please analyze the execution flow of this task and break it down into multiple specific, executable steps. Each step should be a complete operational unit.`)
+}
+
+// parsePlanTaskResponse parses the LLM response for task planning
+func (a *DefaultAgent) parsePlanTaskResponse(response string) ([]string, error) {
+	// Try to find JSON in the response
+	jsonStart := strings.Index(response, "{")
+	jsonEnd := strings.LastIndex(response, "}")
+	if jsonStart == -1 || jsonEnd == -1 || jsonEnd <= jsonStart {
+		return nil, fmt.Errorf("no JSON found in response")
+	}
+
+	jsonStr := response[jsonStart : jsonEnd+1]
+
+	var result struct {
+		Steps []string `json:"steps"`
+	}
+
+	if err := json.Unmarshal([]byte(jsonStr), &result); err != nil {
+		return nil, fmt.Errorf("parse JSON: %w", err)
+	}
+
+	if len(result.Steps) == 0 {
+		return nil, fmt.Errorf("no steps found in response")
+	}
+
+	return result.Steps, nil
+}
+
+// buildPlanStepSystemPrompt builds the system prompt for step planning
+func (a *DefaultAgent) buildPlanStepSystemPrompt() string {
+	lang := a.config.Lang
+	if lang == "" {
+		lang = "zh"
+	}
+
+	if lang == "zh" {
+		return `你是一个步骤执行规划专家，负责将任务步骤转换为具体的UI操作序列。
+
+可用的UI操作：
+- Launch: 启动应用，参数：{"package": "应用包名"}
+- Tap: 点击屏幕，参数：{"x": 坐标, "y": 坐标}
+- Type: 输入文本，参数：{"text": "要输入的内容"}
+- Swipe: 滑动屏幕，参数：{"start": [x1,y1], "end": [x2,y2]}
+- Back: 返回，参数：{}
+- Home: 主屏幕，参数：{}
+- Wait: 等待，参数：{"duration_ms": 毫秒数}
+
+输出格式要求：
+请以JSON格式输出，格式如下：
+{
+  "action_steps": [
+    {
+      "name": "操作名称",
+      "params": {"参数名": "参数值"},
+      "device_id": "设备ID"
+    }
+  ]
+}
+
+只输出JSON，不要其他内容。`
+	}
+
+	return `You are a step execution planning expert responsible for converting task steps into specific UI operation sequences.
+
+Available UI operations:
+- Launch: Launch app, params: {"package": "app package name"}
+- Tap: Tap screen, params: {"x": coordinate, "y": coordinate}
+- Type: Input text, params: {"text": "content to input"}
+- Swipe: Swipe screen, params: {"start": [x1,y1], "end": [x2,y2]}
+- Back: Go back, params: {}
+- Home: Home screen, params: {}
+- Wait: Wait, params: {"duration_ms": milliseconds}
+
+Output format requirements:
+Please output in JSON format as follows:
+{
+  "action_steps": [
+    {
+      "name": "operation name",
+      "params": {"param_name": "param_value"},
+      "device_id": "device_id"
+    }
+  ]
+}
+
+Output only JSON, no other content.`
+}
+
+// buildPlanStepUserPrompt builds the user prompt for step planning
+func (a *DefaultAgent) buildPlanStepUserPrompt(step string, screenInfo uiagent.ScreenInfo) string {
+	lang := a.config.Lang
+	if lang == "" {
+		lang = "zh"
+	}
+
+	screenDesc := fmt.Sprintf("当前应用：%s", screenInfo.App)
+	if screenInfo.ScreenshotBase64 != "" {
+		screenDesc += "，有截图信息"
+	}
+
+	if lang == "zh" {
+		return fmt.Sprintf(`请将以下步骤转换为具体的UI操作序列：
+
+步骤：%s
+屏幕状态：%s
+
+请分析这个步骤需要执行哪些UI操作，按照正确的顺序排列。每个操作应该是可直接执行的UI动作。`, step, screenDesc)
+	}
+
+	return fmt.Sprintf(`Please convert the following step into a specific UI operation sequence:
+
+Step: %s
+Screen state: %s
+
+Please analyze which UI operations this step needs to perform, arranged in the correct order. Each operation should be a directly executable UI action.`)
+}
+
+// parsePlanStepResponse parses the LLM response for step planning
+func (a *DefaultAgent) parsePlanStepResponse(response string) ([]uiagent.ActionStep, error) {
+	// Try to find JSON in the response
+	jsonStart := strings.Index(response, "{")
+	jsonEnd := strings.LastIndex(response, "}")
+	if jsonStart == -1 || jsonEnd == -1 || jsonEnd <= jsonStart {
+		return nil, fmt.Errorf("no JSON found in response")
+	}
+
+	jsonStr := response[jsonStart : jsonEnd+1]
+
+	var result struct {
+		ActionSteps []uiagent.ActionStep `json:"action_steps"`
+	}
+
+	if err := json.Unmarshal([]byte(jsonStr), &result); err != nil {
+		return nil, fmt.Errorf("parse JSON: %w", err)
+	}
+
+	if len(result.ActionSteps) == 0 {
+		return nil, fmt.Errorf("no action steps found in response")
+	}
+
+	// Set device ID for all steps
+	for i := range result.ActionSteps {
+		if result.ActionSteps[i].DeviceID == "" {
+			result.ActionSteps[i].DeviceID = a.config.DeviceID
+		}
+	}
+
+	return result.ActionSteps, nil
+}
+
+// PlanTask breaks down a task into steps using LLM
+func (a *LangChainAgent) PlanTask(ctx context.Context, task string) (*PlanTaskResult, error) {
+	zap.L().Info("LangChainAgent.PlanTask started", zap.String("task", task))
+
+	startTime := time.Now()
+	defer func() {
+		duration := time.Since(startTime)
+		zap.L().Info("LangChainAgent.PlanTask completed", zap.Duration("duration", duration))
+	}()
+
+	// Build prompt for task decomposition
+	prompt := a.buildTaskPlanningPrompt(task)
+
+	// Prepare messages
+	systemPrompt := a.getTaskPlanningSystemPrompt()
+	messages := []llms.MessageContent{
+		llms.TextParts(llms.ChatMessageTypeSystem, systemPrompt),
+		llms.TextParts(llms.ChatMessageTypeHuman, prompt),
+	}
+
+	// Call LLM
+	llmResult, err := a.llm.GenerateContent(ctx, messages, llms.WithTemperature(0.1))
+	if err != nil {
+		zap.L().Error("PlanTask LLM call failed", zap.Error(err))
+		return nil, fmt.Errorf("llm call failed: %w", err)
+	}
+
+	// Extract response
+	response := ""
+	if len(llmResult.Choices) > 0 {
+		response = llmResult.Choices[0].Content
+	}
+
+	// Parse steps from response
+	steps, err := a.parseTaskPlanningResponse(response)
+	if err != nil {
+		zap.L().Warn("Failed to parse task planning response, falling back to single step", zap.String("response", response), zap.Error(err))
+		steps = []string{task} // Fallback to original task as single step
+	}
+
+	// Create interaction record
+	interaction := &LLMInteractionRecord{
+		TaskID:    a.taskID,
+		StepIndex: -1, // -1 indicates PlanTask
+		RequestData: map[string]interface{}{
+			"task":    task,
+			"prompt":  prompt,
+			"system":  systemPrompt,
+		},
+		ResponseData: map[string]interface{}{
+			"raw_response": response,
+			"parsed_steps": steps,
+		},
+		LatencyMs: time.Since(startTime).Milliseconds(),
+		Success:   err == nil,
+		Error:     "",
+	}
+	if err != nil {
+		interaction.Error = err.Error()
+	}
+
+	zap.L().Info("PlanTask completed successfully",
+		zap.Int("step_count", len(steps)),
+		zap.Strings("steps", steps))
+
+	return &PlanTaskResult{
+		Steps:       steps,
+		Interaction: interaction,
+	}, nil
+}
+
+// PlanStepActions converts a single step into executable UI actions
+func (a *LangChainAgent) PlanStepActions(ctx context.Context, step string) (*PlanStepActionsResult, error) {
+	zap.L().Info("LangChainAgent.PlanStepActions started", zap.String("step", step))
+
+	startTime := time.Now()
+	defer func() {
+		duration := time.Since(startTime)
+		zap.L().Info("LangChainAgent.PlanStepActions completed", zap.Duration("duration", duration))
+	}()
+
+	// Get current screen state
+	state, err := a.platform.CaptureState(ctx)
+	if err != nil {
+		zap.L().Error("Failed to capture screen state", zap.Error(err))
+		return nil, fmt.Errorf("capture state: %w", err)
+	}
+
+	// Build prompt for step action planning
+	prompt := a.buildStepActionPlanningPrompt(step, state)
+
+	// Prepare messages
+	systemPrompt := a.getStepActionPlanningSystemPrompt()
+	messages := []llms.MessageContent{
+		llms.TextParts(llms.ChatMessageTypeSystem, systemPrompt),
+		llms.TextParts(llms.ChatMessageTypeHuman, prompt),
+	}
+
+	// Call LLM
+	llmResult, err := a.llm.GenerateContent(ctx, messages, llms.WithTemperature(0.1))
+	if err != nil {
+		zap.L().Error("PlanStepActions LLM call failed", zap.Error(err))
+		return nil, fmt.Errorf("llm call failed: %w", err)
+	}
+
+	// Extract response
+	response := ""
+	if len(llmResult.Choices) > 0 {
+		response = llmResult.Choices[0].Content
+	}
+
+	// Parse actions from response
+	actions, err := a.parseStepActionPlanningResponse(response)
+	if err != nil {
+		zap.L().Warn("Failed to parse step action planning response", zap.String("response", response), zap.Error(err))
+		actions = []string{step} // Fallback to original step as single action
+	}
+
+	// Create interaction record (step index will be set by caller)
+	interaction := &LLMInteractionRecord{
+		TaskID:    a.taskID,
+		StepIndex: 0, // Will be updated by caller
+		RequestData: map[string]interface{}{
+			"step":   step,
+			"screen": map[string]interface{}{
+				"app":              state.App,
+				"screenshot_size":  len(state.ScreenshotBase64),
+				"page_source_size": len(state.Extras["page_source"].(string)),
+			},
+			"prompt": prompt,
+			"system": systemPrompt,
+		},
+		ResponseData: map[string]interface{}{
+			"raw_response": response,
+			"parsed_actions": actions,
+		},
+		LatencyMs: time.Since(startTime).Milliseconds(),
+		Success:   err == nil,
+		Error:     "",
+	}
+	if err != nil {
+		interaction.Error = err.Error()
+	}
+
+	zap.L().Info("PlanStepActions completed successfully",
+		zap.Int("action_count", len(actions)),
+		zap.Strings("actions", actions))
+
+	return &PlanStepActionsResult{
+		Actions:     actions,
+		Interaction: interaction,
+	}, nil
+}
+
+// buildTaskPlanningPrompt builds the prompt for task planning
+func (a *LangChainAgent) buildTaskPlanningPrompt(task string) string {
+	var sb strings.Builder
+
+	sb.WriteString(fmt.Sprintf("请将以下用户任务分解为具体的执行步骤：\n\n任务：%s\n\n", task))
+	sb.WriteString("请按照以下原则进行任务分解：\n")
+	sb.WriteString("1. **原子性**：每个步骤应该是独立、可完成的最小单元\n")
+	sb.WriteString("2. **可执行性**：每个步骤都应该是可以通过UI操作实际完成的\n")
+	sb.WriteString("3. **逻辑顺序**：步骤之间要有明确的先后依赖关系\n")
+	sb.WriteString("4. **完整性**：所有步骤组合起来能够完成整个任务\n\n")
+	sb.WriteString("请返回JSON格式的结果：\n")
+	sb.WriteString("{\n")
+	sb.WriteString("  \"steps\": [\n")
+	sb.WriteString("    \"步骤1的具体描述\",\n")
+	sb.WriteString("    \"步骤2的具体描述\",\n")
+	sb.WriteString("    \"...\"\n")
+	sb.WriteString("  ]\n")
+	sb.WriteString("}\n\n")
+	sb.WriteString("只需要返回JSON，不要包含其他内容。")
+
+	return sb.String()
+}
+
+// getTaskPlanningSystemPrompt returns the system prompt for task planning
+func (a *LangChainAgent) getTaskPlanningSystemPrompt() string {
+	return `你是一个专业的任务分解专家，擅长将复杂的用户任务分解为具体的、可执行的步骤。
+
+你的任务是将用户提供的自然语言任务分解为一系列具体的执行步骤，每个步骤都应该是：
+1. 原子性的：独立完成，不依赖其他步骤
+2. 可执行的：可以通过UI操作实际完成
+3. 有序的：步骤之间有明确的执行顺序
+
+请确保分解的步骤是完整的，能够覆盖任务的所有方面。`
+}
+
+// parseTaskPlanningResponse parses the LLM response for task planning
+func (a *LangChainAgent) parseTaskPlanningResponse(response string) ([]string, error) {
+	// Try to find JSON in the response
+	jsonStart := strings.Index(response, "{")
+	jsonEnd := strings.LastIndex(response, "}")
+	if jsonStart == -1 || jsonEnd == -1 || jsonEnd <= jsonStart {
+		return nil, fmt.Errorf("no JSON found in response")
+	}
+
+	jsonStr := response[jsonStart : jsonEnd+1]
+
+	var result struct {
+		Steps []string `json:"steps"`
+	}
+
+	if err := json.Unmarshal([]byte(jsonStr), &result); err != nil {
+		return nil, fmt.Errorf("failed to parse JSON: %w", err)
+	}
+
+	if len(result.Steps) == 0 {
+		return nil, fmt.Errorf("no steps found in response")
+	}
+
+	return result.Steps, nil
+}
+
+// buildStepActionPlanningPrompt builds the prompt for step action planning
+func (a *LangChainAgent) buildStepActionPlanningPrompt(step string, state *tools.ScreenState) string {
+	var sb strings.Builder
+
+	sb.WriteString(fmt.Sprintf("请将以下步骤转换为具体的UI操作序列：\n\n步骤：%s\n\n", step))
+
+	// Add current app info
+	if state.App != "" {
+		sb.WriteString(fmt.Sprintf("当前应用：%s\n", state.App))
+	}
+
+	// Add page source info (truncated)
+	if pageSource, ok := state.Extras["page_source"].(string); ok && pageSource != "" {
+		if len(pageSource) > 1000 {
+			pageSource = pageSource[:1000] + "..."
+		}
+		sb.WriteString(fmt.Sprintf("页面结构：\n%s\n\n", pageSource))
+	}
+
+	sb.WriteString("请分析这个步骤需要执行哪些UI操作，按照正确的顺序排列。\n")
+	sb.WriteString("每个操作应该是可直接执行的UI动作，如：\n")
+	sb.WriteString("- 点击某个按钮或元素\n")
+	sb.WriteString("- 输入文本内容\n")
+	sb.WriteString("- 滑动屏幕\n")
+	sb.WriteString("- 等待加载\n")
+	sb.WriteString("- 启动应用\n\n")
+	sb.WriteString("请返回JSON格式的结果：\n")
+	sb.WriteString("{\n")
+	sb.WriteString("  \"actions\": [\n")
+	sb.WriteString("    \"操作1的具体描述\",\n")
+	sb.WriteString("    \"操作2的具体描述\",\n")
+	sb.WriteString("    \"...\"\n")
+	sb.WriteString("  ]\n")
+	sb.WriteString("}\n\n")
+	sb.WriteString("只需要返回JSON，不要包含其他内容。")
+
+	return sb.String()
+}
+
+// getStepActionPlanningSystemPrompt returns the system prompt for step action planning
+func (a *LangChainAgent) getStepActionPlanningSystemPrompt() string {
+	return `你是一个UI自动化专家，擅长将抽象的步骤描述转换为具体的、可执行的UI操作序列。
+
+你的任务是将用户提供的步骤描述转换为一系列具体的UI操作，每个操作都应该是：
+1. 具体的：明确指出要操作的UI元素或区域
+2. 可执行的：能够通过自动化工具直接执行
+3. 有序的：操作之间有正确的执行顺序
+
+请基于当前的应用状态和页面信息，提供准确的UI操作序列。`
+}
+
+// parseStepActionPlanningResponse parses the LLM response for step action planning
+func (a *LangChainAgent) parseStepActionPlanningResponse(response string) ([]string, error) {
+	// Try to find JSON in the response
+	jsonStart := strings.Index(response, "{")
+	jsonEnd := strings.LastIndex(response, "}")
+	if jsonStart == -1 || jsonEnd == -1 || jsonEnd <= jsonStart {
+		return nil, fmt.Errorf("no JSON found in response")
+	}
+
+	jsonStr := response[jsonStart : jsonEnd+1]
+
+	var result struct {
+		Actions []string `json:"actions"`
+	}
+
+	if err := json.Unmarshal([]byte(jsonStr), &result); err != nil {
+		return nil, fmt.Errorf("failed to parse JSON: %w", err)
+	}
+
+	if len(result.Actions) == 0 {
+		return nil, fmt.Errorf("no actions found in response")
+	}
+
+	return result.Actions, nil
+}
+
+// SetTaskID sets the current task ID for interaction records
+func (a *LangChainAgent) SetTaskID(taskID string) {
+	a.taskID = taskID
+}
+
+// GetPlanSteps returns the planned task steps
+func (a *LangChainAgent) GetPlanSteps() []string {
+	return a.planSteps
+}
+
+// SetPlanSteps sets the planned task steps
+func (a *LangChainAgent) SetPlanSteps(steps []string) {
+	a.planSteps = steps
+}
+
+// buildStepInputWithPlan builds the input prompt for a planned step with enhanced context
+func (a *LangChainAgent) buildStepInputWithPlan(step string, stepIndex int, state *tools.ScreenState) string {
+	var sb strings.Builder
+
+	// Current step information
+	sb.WriteString(fmt.Sprintf("当前执行步骤 %d/%d：%s\n\n", stepIndex+1, len(a.planSteps), step))
+
+	// All planned steps overview
+	sb.WriteString("=== 完整任务计划 ===\n")
+	for i, plannedStep := range a.planSteps {
+		status := "⏳ 待执行"
+		if i < stepIndex {
+			status = "✅ 已完成"
+		} else if i == stepIndex {
+			status = "🔄 正在执行"
+		}
+		sb.WriteString(fmt.Sprintf("步骤 %d: %s %s\n", i+1, status, plannedStep))
+	}
+	sb.WriteString("\n")
+
+	// Current screen state
+	sb.WriteString("=== 当前屏幕状态 ===\n")
+	sb.WriteString(fmt.Sprintf("应用: %s\n", state.App))
+
+	// Page source (truncated)
+	if pageSource, ok := state.Extras["page_source"].(string); ok && pageSource != "" {
+		pageSource := pageSource
+		if len(pageSource) > 2000 {
+			pageSource = pageSource[:2000] + "...(truncated)"
+		}
+		sb.WriteString(fmt.Sprintf("页面源:\n%s\n", pageSource))
+	}
+
+	// Operation history
+	if len(a.operationHistory) > 0 {
+		sb.WriteString("\n=== 已完成的操作历史 ===\n")
+		for i, op := range a.operationHistory {
+			sb.WriteString(fmt.Sprintf("操作 %d: %s\n", i+1, truncateStr(op.Action, 100)))
+			if op.Result != "" {
+				sb.WriteString(fmt.Sprintf("  结果: %s\n", truncateStr(op.Result, 100)))
+			}
+		}
+	}
+
+	// Instructions with step context
+	sb.WriteString("\n=== 执行指导 ===\n")
+	sb.WriteString("你正在执行计划中的一个步骤。请根据当前屏幕状态执行相应的UI操作。\n\n")
+
+	if stepIndex == 0 {
+		sb.WriteString("这是第一个步骤，确保你从正确的应用开始。\n")
+	}
+
+	sb.WriteString("重要规则：\n")
+	sb.WriteString("- 必须使用工具实际执行UI操作，不能仅仅描述\n")
+	sb.WriteString("- 仔细检查当前应用是否正确\n")
+	sb.WriteString("- 如果需要等待页面加载，使用Wait工具\n")
+	sb.WriteString("- 如果找不到目标元素，使用Swipe滑动查找\n")
+	sb.WriteString("- 当前步骤完成后，调用Finish工具\n")
+	sb.WriteString("- 如果发现这个步骤已经完成，可以调用Skip工具跳过\n\n")
+
+	sb.WriteString("记住：只有实际通过工具执行完当前步骤后，才能调用Finish或Skip！")
+
+	return sb.String()
+}
+
+// Helper functions
+
+func truncateStr(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen] + "..."
+}
