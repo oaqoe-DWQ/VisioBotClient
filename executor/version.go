@@ -9,7 +9,7 @@ var (
 	BuildVersion = "v0.1.2-macOS-amd64"
 	// BuildVersionEndTime is the end-of-life timestamp in local time.
 	// Format: "YYYY-MM-DD HH:MM:SS"
-	BuildVersionEndTime = "2026-06-29 23:59:59"
+	BuildVersionEndTime = "2099-06-29 23:59:59"
 )
 
 // BuildVersionEnd parses BuildVersionEndTime to time.Time (local).
