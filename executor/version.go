@@ -6,7 +6,7 @@ import "time"
 // overwritten at link time with -ldflags "-X main.BuildVersion=..." when building.
 var (
 	// BuildVersion is the user-visible version string. Example: "V1.0.0-Windows-amd64"
-	BuildVersion = "v0.1.2-macOS-amd64"
+	BuildVersion = "v0.1.4-macOS-amd64"
 	// BuildVersionEndTime is the end-of-life timestamp in local time.
 	// Format: "YYYY-MM-DD HH:MM:SS"
 	BuildVersionEndTime = "2099-06-29 23:59:59"
