@@ -2,7 +2,7 @@
 
 AI 实现的 UI 自动化测试项目，基于大语言模型驱动的智能 UI 测试工具。
 
-![Yangfan QR Code](./docs/yangfan.png)
+![Yangfan QR Code](./docs/yangfan.jpg)
 
 ## 项目概述
 
